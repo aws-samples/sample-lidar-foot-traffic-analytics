@@ -5,7 +5,7 @@
 python3 scripts/track_centroids.py
  --input-dir s3_data
   --start-clock "13:00:00" 
-  --min-track-frames 0 --max-match-distance 1.1 --time-window 150  --max-gap-seconds 9 --event-death-x 0.8 --coast-velocity-decay 0.7 --near-wall-gap-seconds 15  --make-video  --make-event 
+  --min-track-frames 0 --max-match-distance 1.1 --time-window 150  --max-gap-seconds 9 --event-death-x 0.8 --coast-velocity-decay 0.7 --near-wall-gap-seconds 15 --make-events
 
 The s3_data files use a `.gz` extension but contain newline-delimited JSON
 (one frame per line). Each frame looks like:
@@ -19,7 +19,7 @@ centroids across consecutive frames (greedy nearest-neighbour with a distance
 gate and short-gap coasting to survive detection dropouts).
 
 The tracker produces analytics outputs (foot-traffic chart, events plot,
-optional videos and diagnostics). `t`, used internally and in any point
+optional trajectory plot and diagnostics). `t`, used internally and in any point
 listing, is the global frame index (0-based, in time order across all files).
 """
 import argparse
@@ -28,8 +28,6 @@ import gzip
 import json
 import os
 import re
-import shutil
-import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,7 +39,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 from matplotlib.lines import Line2D
-from matplotlib.patches import Rectangle, Circle
+from matplotlib.patches import Rectangle
 import numpy as np
 
 # Matches the UTC timestamp embedded in stream filenames, e.g.
@@ -294,51 +292,6 @@ def parse_args():
                         help='Also render a trajectory plot of the tracks.')
     parser.add_argument('--plot-output', default='s3_data_plots/trajectories.png',
                         help='Output path for the trajectory plot.')
-    parser.add_argument('--make-video', action='store_true', default=False,
-                        help='Also render a video of the tracks with fading '
-                             'trails behind each person.')
-    parser.add_argument('--video-output', default='s3_data_plots/track_trails.mp4',
-                        help='Output path for the trajectory video.')
-    parser.add_argument('--make-debug-video', action='store_true', default=False,
-                        help='Render a minimal debug video: raw detections '
-                             'from the data (gray dots) plus the event-boundary '
-                             'lines, with no tracking, ids, trails, or colors.')
-    parser.add_argument('--debug-video-output',
-                        default='s3_data_plots/debug.mp4',
-                        help='Output path for the minimal debug video.')
-    parser.add_argument('--video-y-min', type=float, default=None,
-                        help='Override the video view lower y bound (m) for '
-                             'debugging, e.g. 0 to show only y>0. Does not '
-                             'affect tracking/ROI. Defaults to --y-min.')
-    parser.add_argument('--video-y-max', type=float, default=None,
-                        help='Override the video view upper y bound (m). '
-                             'Defaults to --y-max.')
-    parser.add_argument('--trail-length', type=int, default=15,
-                        help='How many past frames of a track stay visible as '
-                             'a fading trail.')
-    parser.add_argument('--death-fade-frames', type=int, default=15,
-                        help='After a track ends, how many frames its track id '
-                             'lingers at the last position, fading out in '
-                             'black.')
-    parser.add_argument('--circle-radius', type=float, default=0.15,
-                        help='Drawn radius (m) of each person marker.')
-    parser.add_argument('--fps', type=int, default=1,
-                        help='Output video frames per second.')
-    parser.add_argument('--playback-speed', type=float, default=2.0,
-                        help='Real seconds of data shown per second of video '
-                             '(data is ~1 Hz, so >1 keeps the clip watchable).')
-    parser.add_argument('--make-outlier-videos', action='store_true',
-                        default=False,
-                        help='Render one short clip per outlier track (duration '
-                             '>= --outlier-percentile), named <trackID>_<dur>s.mp4.')
-    parser.add_argument('--outlier-percentile', type=float, default=95.0,
-                        help='Render outlier clips for tracks whose duration is '
-                             'at or above this percentile of all durations.')
-    parser.add_argument('--outlier-pad-seconds', type=float, default=3.0,
-                        help='Seconds of context before the track starts and '
-                             'after it ends in each outlier clip.')
-    parser.add_argument('--outlier-output-dir', default='s3_data_plots/outliers',
-                        help='Directory for the per-outlier clips.')
     parser.add_argument('--dpi', type=int, default=160)
     parser.add_argument('--verbose', '-v', action='store_true', default=False,
                         help='Print status/progress messages to stderr. Off by '
@@ -374,8 +327,7 @@ def parse_args():
                              '(drawn in red on the plot).')
     parser.add_argument('--event-max-duration', type=float, default=300.0,
                         help='Upper bound (s) on in-ROI dwell, applied to ALL '
-                             'outputs (visitors, plots, video, events, '
-                             'outliers). Default 300 (5 minutes); drops '
+                             'outputs (visitors, plots, and events). Default 300 (5 minutes); drops '
                              'stationary artifacts. Use -1 or <=0 to disable.')
     parser.add_argument('--event-y-min', type=float, default=-2.5,
                         help='Lower y bound (m) for both event types.')
@@ -878,7 +830,7 @@ def track_frames(frames, args):
     # (likely stationary artifacts), tracks never inside the event ROI, and
     # tracks that sit stationary in the corner exclusion circle; order by
     # appearance.
-    # Upper in-ROI dwell cap applied to ALL outputs (visitors, plots, video):
+    # Upper in-ROI dwell cap applied to ALL outputs (visitors, plots, events):
     # --event-max-duration (drops stationary artifacts / over-long tracks).
     dur_cap = args.event_max_duration
     finished = [
@@ -952,375 +904,9 @@ def plot_trajectories(tracks, args):
     return output_path
 
 
-def make_trail_video(tracks, frames, args, start_index=0, end_index=None,
-                     output_path=None, title_prefix='', minimal=False):
-    """Render a video where each person is a circle that leaves a fading trail.
-
-    Renders the frame window [start_index, end_index] (defaults to all frames)
-    to `output_path` (defaults to --video-output). `title_prefix` is prepended
-    to the per-frame title. If `minimal` is True, draw only the track-id text
-    at each detection plus the event-boundary lines (no trails, circles, or
-    colors), for debugging.
-    """
-    if not frames:
-        _log('No frames to animate.', flush=True)
-        return None
-
-    max_t = len(frames) - 1
-    win_start = max(0, start_index)
-    win_end = max_t if end_index is None else min(max_t, end_index)
-    if win_end < win_start:
-        win_end = win_start
-    # Per-frame points. observed_by_frame holds frames where a track actually
-    # had a detection; coasting_by_frame holds frames where a track is still
-    # alive (coasting through a gap) but was not detected, positioned at its
-    # last known location.
-    observed_by_frame = {}
-    coasting_by_frame = {}
-    dying_by_frame = {}
-    death_fade = max(args.death_fade_frames, 0)
-    # Approved (active) visitor track ids, to highlight in-ROI detections.
-    _deaths, _dwells, _ = classify_events(tracks, args)
-    approved_ids = {e['id'] for e in _deaths} | {e['id'] for e in _dwells}
-    for i, track in enumerate(tracks):
-        display_id = i + 1  # matches the "Track N" numbering in the text output
-        rgb = track_color(i)
-        pts = track['points']
-        for t_index, _time, x, y in pts:
-            observed_by_frame.setdefault(t_index, []).append(
-                (display_id, rgb, x, y))
-        # Fill interior gaps (coasting) at the previous known position.
-        for (t_a, _ta, x_a, y_a), (t_b, _tb, _xb, _yb) in zip(pts, pts[1:]):
-            for tt in range(t_a + 1, t_b):
-                coasting_by_frame.setdefault(tt, []).append(
-                    (display_id, rgb, x_a, y_a))
-        # After the track ends, linger its id at the final position, fading.
-        t_last, _tl, x_last, y_last = pts[-1]
-        for k in range(1, death_fade + 1):
-            tt = t_last + k
-            if tt > max_t:
-                break
-            alpha = 1.0 - k / (death_fade + 1)
-            dying_by_frame.setdefault(tt, []).append(
-                (display_id, x_last, y_last, alpha))
-
-    trail = max(args.trail_length, 0)
-    base_alpha = 0.9
-
-    fig, ax = plt.subplots(figsize=(8, 8))
-    ax.set_aspect('equal', adjustable='box')
-    ax.set_xlim(args.x_min, args.x_max)
-    vy_min = args.video_y_min if args.video_y_min is not None else args.y_min
-    vy_max = args.video_y_max if args.video_y_max is not None else args.y_max
-    ax.set_ylim(vy_min, vy_max)
-    ax.set_xlabel('x (m)')
-    ax.set_ylabel('y (m)')
-    ax.grid(True, alpha=0.25)
-    ax.add_patch(
-        Rectangle((0.0, args.y_min), 0.1, args.y_max - args.y_min,
-                  facecolor='red', edgecolor='darkred', alpha=0.9,
-                  linewidth=2.0, zorder=5)
-    )
-    ax.axvline(0.0, color='red', linewidth=2.5, alpha=0.8, zorder=4)
-    # Dashed gray lines marking the event region of interest.
-    draw_roi(ax, args)
-    # Light-gray outer entry band where new tracks may start.
-    _w = args.entry_band_width
-    band_kw = dict(facecolor='lightgray', edgecolor='none', alpha=0.35, zorder=1)
-    ax.add_patch(Rectangle((args.x_min, args.y_max - _w),
-                           args.x_max - args.x_min, _w, **band_kw))   # top
-    ax.add_patch(Rectangle((args.x_min, args.y_min),
-                           args.x_max - args.x_min, _w, **band_kw))   # bottom
-    ax.add_patch(Rectangle((args.x_max - _w, args.y_min), _w,
-                           args.y_max - args.y_min, **band_kw))       # far x
-    # Gray dashed circles marking the corner exclusion zones (top and bottom).
-    ax.add_patch(Circle((args.event_death_x, args.event_y_max),
-                        args.stationary_corner_radius, fill=False,
-                        edgecolor='gray', linestyle='--', linewidth=1.2,
-                        alpha=0.7, zorder=4))
-    ax.add_patch(Circle((args.event_death_x, args.event_y_min),
-                        args.stationary_corner_radius, fill=False,
-                        edgecolor='gray', linestyle='--', linewidth=1.2,
-                        alpha=0.7, zorder=4))
-    ax.legend(loc='upper right', fontsize=8)
-
-    span = max(args.x_max - args.x_min, args.y_max - args.y_min, 1e-6)
-    marker_diameter_points = max(
-        1.0,
-        2.0 * args.circle_radius / span
-        * min(fig.get_figwidth(), fig.get_figheight()) * 72.0,
-    )
-    marker_area = marker_diameter_points * marker_diameter_points
-    # Three layers: faded trail (no edge), coasting tracks (hollow squares),
-    # and the latest detected position (filled circle with a dark edge ring).
-    trail_scatter = ax.scatter([], [], s=marker_area, edgecolors='none',
-                               zorder=2)
-    coast_scatter = ax.scatter([], [], s=marker_area, marker='s',
-                               facecolors='none', linewidths=1.8, zorder=3)
-    edge_width = max(1.0, marker_diameter_points * 0.12)
-    current_scatter = ax.scatter([], [], s=marker_area, marker='o',
-                                 edgecolors='black', linewidths=edge_width,
-                                 zorder=4)
-    # Yellow square around in-ROI detections of approved (active) tracks.
-    active_roi_scatter = ax.scatter([], [], s=marker_area * 2.4, marker='s',
-                                    facecolors='none', edgecolors='yellow',
-                                    linewidths=2.0, zorder=5)
-    title = ax.set_title('')
-    empty_offsets = np.empty((0, 2), dtype=np.float64)
-    empty_rgba = np.empty((0, 4), dtype=np.float64)
-    id_labels = []  # Text artists for the current frame's track ids.
-
-    # Offset labels just above each marker (in data units).
-    label_dy = args.circle_radius * 1.4
-
-    def draw_state(t_index):
-        if minimal:
-            # Debug view: raw detections from the data (gray dots) + boundary
-            # lines (already drawn). No tracking, ids, trails, or colors.
-            trail_scatter.set_offsets(empty_offsets)
-            trail_scatter.set_facecolors(empty_rgba)
-            coast_scatter.set_offsets(empty_offsets)
-            coast_scatter.set_edgecolors(empty_rgba)
-            active_roi_scatter.set_offsets(empty_offsets)
-            raw = frames[t_index]['points']
-            if raw:
-                current_scatter.set_offsets(np.asarray(raw, dtype=np.float64))
-                current_scatter.set_facecolors([(0.4, 0.4, 0.4, 0.9)] * len(raw))
-            else:
-                current_scatter.set_offsets(empty_offsets)
-                current_scatter.set_facecolors(empty_rgba)
-            for label in id_labels:
-                label.remove()
-            id_labels.clear()
-            clock = datetime.fromtimestamp(frames[t_index]['time_sec'], DISPLAY_TZ)
-            title.set_text(f'{title_prefix}{clock.strftime("%H:%M:%S")} PST | '
-                           f'detections={len(raw)}')
-            fig.canvas.draw()
-            return np.asarray(fig.canvas.buffer_rgba())
-
-        # --- Fading trail: past observed positions, excluding the current
-        # frame (the current frame is drawn opaque by current_scatter). ---
-        trail_offsets = []
-        trail_colors = []
-        for age in range(trail, 0, -1):
-            ht = t_index - age
-            if ht < 0:
-                continue
-            pts = observed_by_frame.get(ht)
-            if not pts:
-                continue
-            alpha = base_alpha * (1.0 - age / (trail + 1)) if trail else base_alpha
-            for _tid, rgb, x, y in pts:
-                trail_offsets.append((x, y))
-                trail_colors.append((rgb[0], rgb[1], rgb[2], alpha))
-        if trail_offsets:
-            trail_scatter.set_offsets(np.asarray(trail_offsets, dtype=np.float64))
-            trail_scatter.set_facecolors(trail_colors)
-        else:
-            trail_scatter.set_offsets(empty_offsets)
-            trail_scatter.set_facecolors(empty_rgba)
-
-        # --- Latest detected positions: filled circle + dark edge ring. ---
-        observed = observed_by_frame.get(t_index, [])
-        if observed:
-            current_scatter.set_offsets(
-                np.asarray([(x, y) for _t, _r, x, y in observed],
-                           dtype=np.float64))
-            current_scatter.set_facecolors(
-                [(rgb[0], rgb[1], rgb[2], 1.0) for _t, rgb, _x, _y in observed])
-        else:
-            current_scatter.set_offsets(empty_offsets)
-            current_scatter.set_facecolors(empty_rgba)
-
-        # --- Yellow square around in-ROI detections of approved (active)
-        # tracks. ---
-        active_roi = [
-            (x, y) for tid, _r, x, y in observed
-            if tid in approved_ids
-            and args.event_y_min < y < args.event_y_max
-            and 0.0 <= x < args.event_x_max
-        ]
-        if active_roi:
-            active_roi_scatter.set_offsets(np.asarray(active_roi, dtype=np.float64))
-        else:
-            active_roi_scatter.set_offsets(empty_offsets)
-
-        # --- Coasting tracks: alive but undetected this frame -> hollow
-        # square (track-colored) at the last known position. ---
-        coasting = coasting_by_frame.get(t_index, [])
-        if coasting:
-            coast_scatter.set_offsets(
-                np.asarray([(x, y) for _t, _r, x, y in coasting],
-                           dtype=np.float64))
-            coast_scatter.set_edgecolors(
-                [(rgb[0], rgb[1], rgb[2], 1.0) for _t, rgb, _x, _y in coasting])
-        else:
-            coast_scatter.set_offsets(empty_offsets)
-            coast_scatter.set_edgecolors(empty_rgba)
-
-        # --- Track-id labels for both observed and coasting tracks. ---
-        for label in id_labels:
-            label.remove()
-        id_labels.clear()
-        for tid, _rgb, x, y in observed:
-            id_labels.append(
-                ax.text(x, y + label_dy, str(tid), color='black',
-                        fontsize=8, fontweight='bold', ha='center',
-                        va='bottom', zorder=6,
-                        bbox=dict(boxstyle='round,pad=0.1', facecolor='white',
-                                  edgecolor='none', alpha=0.6)))
-        for tid, _rgb, x, y in coasting:
-            id_labels.append(
-                ax.text(x, y + label_dy, str(tid), color='red',
-                        fontsize=8, fontweight='bold', ha='center',
-                        va='bottom', zorder=6,
-                        bbox=dict(boxstyle='square,pad=0.1', facecolor='white',
-                                  edgecolor='red', alpha=0.6)))
-        # Ended tracks: id lingers in black, fading out.
-        dying = dying_by_frame.get(t_index, [])
-        for tid, x, y, alpha in dying:
-            id_labels.append(
-                ax.text(x, y + label_dy, str(tid), color='black',
-                        fontsize=8, fontweight='bold', ha='center',
-                        va='bottom', zorder=6, alpha=alpha))
-
-        clock = datetime.fromtimestamp(frames[t_index]['time_sec'], DISPLAY_TZ)
-        title.set_text(
-            f'{title_prefix}{clock.strftime("%H:%M:%S")} PST | '
-            f'active in ROI={len(active_roi)}'
-        )
-        fig.canvas.draw()
-        return np.asarray(fig.canvas.buffer_rgba())
-
-    # Map output (video) frames to data frames over the window.
-    t0 = frames[win_start]['time_sec']
-    duration = max(frames[win_end]['time_sec'] - t0, 1e-6)
-    speed = max(args.playback_speed, 1e-6)
-    output_fps = max(int(round(args.fps)), 1)
-    video_seconds = duration / speed
-    num_video_frames = max(int(round(video_seconds * output_fps)), 1)
-    data_times = np.asarray(
-        [frames[i]['time_sec'] - t0 for i in range(win_start, win_end + 1)],
-        dtype=np.float64,
-    )
-    video_data_times = np.arange(num_video_frames, dtype=np.float64) / output_fps * speed
-    render_indices = np.clip(
-        np.searchsorted(data_times, video_data_times, side='right') - 1,
-        0, win_end - win_start,
-    ) + win_start
-    _log(
-        f'Rendering {num_video_frames} frames covering {duration:.1f}s of data '
-        f'at {speed:g}x ({output_fps} fps), trail={trail} frames...',
-        flush=True,
-    )
-
-    fig.set_dpi(args.dpi)
-    first_buffer = draw_state(int(render_indices[0]))
-    height, width = first_buffer.shape[:2]
-
-    ffmpeg_bin = (
-        shutil.which('ffmpeg')
-        or matplotlib.rcParams.get('animation.ffmpeg_path', 'ffmpeg')
-    )
-    output_path = Path(output_path) if output_path is not None else Path(args.video_output)
-    # Resolve to an absolute path so a user-supplied name that starts with '-'
-    # can never be parsed by ffmpeg as an option.
-    output_path = output_path.expanduser().resolve()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    # The command is an argv list (no shell), so shell metacharacters in any
-    # element are passed literally and cannot inject commands.
-    command = [
-        ffmpeg_bin, '-y', '-loglevel', 'error',
-        '-f', 'rawvideo', '-pix_fmt', 'rgba',
-        '-s', f'{width}x{height}', '-r', str(output_fps),
-        '-i', '-', '-an',
-        '-vcodec', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '20',
-        str(output_path),
-    ]
-    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-    process = subprocess.Popen(command, stdin=subprocess.PIPE, shell=False)
-
-    cached_index = int(render_indices[0])
-    cached_bytes = first_buffer.tobytes()
-    last_pct = -1
-    try:
-        for video_index, data_index in enumerate(render_indices):
-            data_index = int(data_index)
-            if data_index != cached_index:
-                cached_bytes = draw_state(data_index).tobytes()
-                cached_index = data_index
-            process.stdin.write(cached_bytes)
-            pct = (video_index + 1) * 100 // num_video_frames
-            if pct != last_pct:
-                _progress(f'rendering video: {pct:3d}% '
-                          f'({video_index + 1}/{num_video_frames} frames)')
-                last_pct = pct
-    finally:
-        _progress('rendering video: done', done=True)
-        process.stdin.close()
-        returncode = process.wait()
-    plt.close(fig)
-    if returncode != 0:
-        raise RuntimeError(f'ffmpeg exited with status {returncode}')
-    _log(f'Wrote trajectory video to {output_path}', flush=True)
-    return output_path
-
-
-def make_outlier_videos(tracks, frames, args):
-    """Render one short clip per outlier track, spanning a few seconds before
-    the track starts to a few seconds after it ends. Outliers are the tracks
-    whose duration is at or above the --outlier-percentile of all track
-    durations. Each clip is named <trackID>.mp4."""
-    if not frames or not tracks:
-        return
-    frame_times = np.asarray([f['time_sec'] for f in frames], dtype=np.float64)
-    out_dir = Path(args.outlier_output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    pad = args.outlier_pad_seconds
-
-    # Active-in-ROI (approved) tracks only.
-    approved = approved_track_ids(tracks, args)
-    durations = np.asarray(
-        [t.get('roi_duration', roi_dwell_seconds(t['points'], args))
-         for i, t in enumerate(tracks) if (i + 1) in approved],
-        dtype=np.float64,
-    )
-    if not len(durations):
-        _log('No active-in-ROI tracks for outlier clips.', flush=True)
-        return
-    # Print duration statistics over the active-in-ROI tracks.
-    _log('Track duration statistics (active in ROI, s):', flush=True)
-    _log(f'  count={len(durations)}  mean={durations.mean():.1f}  '
-          f'median={np.median(durations):.1f}  max={durations.max():.1f}',
-          flush=True)
-    for p in (50, 75, 90, 95, 99):
-        _log(f'  p{p}={np.percentile(durations, p):.1f}', flush=True)
-
-    threshold = float(np.percentile(durations, args.outlier_percentile))
-    _log(f'Outlier clips for tracks with duration >= p'
-          f'{args.outlier_percentile:g} = {threshold:.1f}s.', flush=True)
-
-    for i, track in enumerate(tracks):
-        display_id = i + 1
-        if display_id not in approved:
-            continue
-        duration = track.get('roi_duration',
-                             roi_dwell_seconds(track['points'], args))
-        if duration < threshold:
-            continue
-        first_time = track['points'][0][1]
-        last_time = track['points'][-1][1]
-        start_index = int(np.searchsorted(frame_times, first_time - pad, 'left'))
-        end_index = int(np.searchsorted(frame_times, last_time + pad, 'right')) - 1
-        start_index = max(0, start_index)
-        end_index = min(len(frames) - 1, end_index)
-        out_path = out_dir / f'{display_id}_{duration:.0f}s.mp4'
-        title_prefix = f'Track {display_id} ({duration:.0f}s) | '
-        _log(f'  outlier track {display_id} (dur {duration:.1f}s): '
-              f'frames {start_index}..{end_index} -> {out_path}', flush=True)
-        make_trail_video(tracks, frames, args, start_index=start_index,
-                         end_index=end_index, output_path=out_path,
-                         title_prefix=title_prefix)
+# Video export (track-trail, debug, and per-outlier MP4 clips) was removed
+# so this script no longer launches an external ffmpeg process. All
+# outputs are static PNG figures written with Matplotlib.
 
 
 def run_diagnostics(frames, tracks, args):
@@ -1638,16 +1224,6 @@ def main():
 
     if args.make_events:
         plot_events(tracks, args)
-
-    if args.make_video:
-        make_trail_video(tracks, frames, args)
-
-    if args.make_debug_video:
-        make_trail_video(tracks, frames, args,
-                         output_path=args.debug_video_output, minimal=True)
-
-    if args.make_outlier_videos:
-        make_outlier_videos(tracks, frames, args)
 
 
 if __name__ == '__main__':

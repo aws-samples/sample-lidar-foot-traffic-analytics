@@ -138,10 +138,10 @@ The script writes `people_count_over_time.png` and `accumulated_xy_circles.mp4` 
 
 - **Foot traffic:** new visitors per time bin (default 30 minutes), each visitor counted once
 - **Dwell time:** time each visitor spends inside the event region of interest (ROI), with a histogram
-- **Visualizations (optional):** trajectory plots, event plots, videos of tracks and raw detections, and diagnostics
+- **Visualizations (optional):** trajectory plots, event plots, and diagnostics
 
 ```bash
-python3 scripts/track_centroids.py --input-dir s3_data --make-events --make-video
+python3 scripts/track_centroids.py --input-dir s3_data --make-events --make-plot
 ```
 
 Outputs are written to `s3_data_plots/`. Run `python3 scripts/track_centroids.py --help` for tracker, ROI, and output options.
