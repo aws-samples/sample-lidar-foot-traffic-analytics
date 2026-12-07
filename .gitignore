@@ -30,3 +30,6 @@ iot-cert/
 
 # Local archives
 *.zip
+
+# macOS
+.DS_Store
