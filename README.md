@@ -6,15 +6,15 @@ Use a fixed Livox MID-360 to build a background model, detect and track people i
 
 ```mermaid
 flowchart LR
-    lidar[Livox MID-360] --> driver[ROS 2 Livox driver]
-    driver --> phase1[Phase 1 — Capture the static background]
-    phase1 --> voxels[Saved voxel model]
-    driver --> phase2[Phase 2 — Remove background and track people]
-    voxels --> phase2
-    driver --> rviz[RViz]
-    voxels --> rviz
-    phase2 --> rviz
-    phase2 -. 2D centroids .-> iot[AWS IoT Core — Optional]
+    sensor["Livox MID-360<br/>+ ROS 2 driver"]
+    phase1["Phase 1<br/>Capture static background"]
+    phase2["Phase 2<br/>Remove background<br/>and track people"]
+    iot["AWS IoT Core<br/>(optional)"]
+
+    sensor -->|point clouds| phase1
+    sensor -->|point clouds| phase2
+    phase1 -->|voxel model| phase2
+    phase2 -. 2D centroids .-> iot
 ```
 
 Phase 1 combines scans from an empty room into a voxel model. Phase 2 uses that model to remove static surfaces from each incoming scan, then clusters and tracks the remaining person detections.
