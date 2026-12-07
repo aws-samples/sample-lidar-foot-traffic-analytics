@@ -1,0 +1,32 @@
+# ROS 2 and Python build artifacts
+build/
+install/
+log/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+
+# Local recordings and generated models
+/bags/
+/recordings/
+/all_tracked_people_recording/
+/livox_new_place*/
+/phase1_background*/
+/out_tracked_locations*/
+/out_heatmap_plots/
+*.db3
+*.db3-*
+*.mcap
+*.bag
+*.npz
+
+# Local credentials
+.aws/
+iot-cert/
+.env
+*.pem
+*.key
+*.p12
+
+# Local archives
+*.zip
