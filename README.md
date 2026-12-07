@@ -150,3 +150,11 @@ Outputs are written to `s3_data_plots/`. Run `python3 scripts/track_centroids.py
 
 - [Phase 2 parameters](src/livox_world_view/PHASE2_PARAMETERS.md) covers crop bounds, clustering, tracking, and MQTT settings.
 - [Voxel visualizer](scripts/show_background_voxels.py) renders the background model, ROI, LiDAR marker, and person footprints.
+
+## Security
+
+See [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications) for more information.
+
+## License
+
+This library is licensed under the MIT-0 License. See the [LICENSE](LICENSE) file.
